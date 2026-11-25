@@ -14,7 +14,7 @@ class GuiRegression(unittest.TestCase):
         except tk.TclError:
             self.skipTest('No graphical display')
         self.app = SiskApp(self.root)
-        self.status = {'type':'status','node':0,'id':256,'bitrate':250000,'mode':'normal','state':'RUNNING','ready_mask':0,'ids':[0,0,0,0]}
+        self.status = {'type':'status','node':0,'id':256,'bitrate':250000,'mode':'normal','state':'RUNNING','ready_mask':0,'ids':[0,0],'race_active':False}
         self.app._refresh_status(self.status)
     def tearDown(self):
         if hasattr(self,'root'):
@@ -56,5 +56,24 @@ class GuiRegression(unittest.TestCase):
             self.assertNotIn('Błąd GUI',self.app.log.get('1.0','end'))
         finally:
             self.root.tk.call('ttk::combobox::Unpost',str(self.app.node_combo))
+
+    def test_two_ready_start_and_busy_guard(self):
+        self.app.link = object()
+        ready = dict(self.status, node=1, ready=True, ready_mask=3, ids=[256,512])
+        self.app._refresh_status(ready)
+        self.assertEqual(str(self.app.start_button.cget('state')), 'normal')
+        self.assertEqual(len(self.app.peer_table.get_children()), 2)
+        for status in (dict(ready,node=2), dict(ready,race_active=True), dict(ready,ids=[256,256]),dict(ready,tx_pending=1),dict(ready,ids=[256,512,768,128])):
+            self.app._refresh_status(status)
+            self.assertEqual(str(self.app.start_button.cget('state')), 'disabled')
+    def test_result_table_two_competitors(self):
+        self.app._race_started({'round':1,'coordinator':1})
+        r = dict(round=1,node=1,id=256,queued=True,complete=True,clean=True,peer_rx=24,expected=24,arb_lost_delta=0,tx_failed_delta=0)
+        self.app._race_result(r)
+        self.app._race_result(dict(r,node=2,id=512,arb_lost_delta=5))
+        self.assertEqual(len(self.app.result_table.get_children()),2)
+        self.assertIn('Arbitraż potwierdzony',self.app.race_summary_label.cget('text'))
+        self.app._race_result(dict(r,round=0,node=2,id=512,arb_lost_delta=0))
+        self.assertIn('Arbitraż potwierdzony',self.app.race_summary_label.cget('text'))
 
 if __name__=='__main__': unittest.main()

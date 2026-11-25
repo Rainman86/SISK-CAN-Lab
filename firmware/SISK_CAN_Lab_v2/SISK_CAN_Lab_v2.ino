@@ -1,6 +1,6 @@
 /*
- * SISK CAN Lab v2.0 - ESP32-C3 + Waveshare SN65HVD230
- * Single image for all four ECUs; node number set via USB and stored in NVS.
+ * SISK CAN Lab v2.3 - ESP32-C3 + Waveshare SN65HVD230
+ * Single image for both ECUs; node number set via USB and stored in NVS.
  * USB: newline-delimited JSON output, ASCII command input.
  * CAN: classical 11-bit 250 kbit/s default, no CAN FD.
  *
@@ -21,10 +21,12 @@ namespace {
 constexpr gpio_num_t CAN_TX = GPIO_NUM_6;
 constexpr gpio_num_t CAN_RX = GPIO_NUM_7;
 constexpr uint16_t ID_READY = 0x700;
-constexpr uint16_t ID_START = 0x701;
-constexpr uint16_t ID_RESULT = 0x702;
+constexpr uint16_t ID_START = 0x702; // ECU1 PREPARE
+constexpr uint16_t ID_GO = 0x703;    // ECU2 GO
+constexpr uint16_t ID_RESULT = 0x704; // + node - 1
+constexpr uint8_t RACE_FRAMES = 24;
 constexpr uint8_t MAGIC = 0xA5;
-constexpr uint16_t DEFAULT_IDS[4] = {0x100, 0x200, 0x300, 0x080};
+constexpr uint16_t DEFAULT_IDS[2] = {0x100, 0x200};
 constexpr uint32_t READY_INTERVAL_MS = 700;
 constexpr uint32_t READY_TIMEOUT_MS = 2600;
 constexpr uint32_t RESULT_DELAY_MS = 350;
@@ -42,23 +44,25 @@ uint32_t periodMs = 500, lastPeriodMs = 0, lastReadyMs = 0;
 uint32_t appRx = 0, appTxQueued = 0, appTxReject = 0, seq = 0;
 uint16_t burstRemaining = 0;
 uint16_t roundSequence = 0;
-uint32_t peerSeenAt[4] = {};
-uint16_t peerId[4] = {};
-bool peerReady[4] = {};
+uint32_t peerSeenAt[2] = {};
+uint16_t peerId[2] = {};
+bool peerReady[2] = {};
 char cmdBuffer[128] = {};
 size_t cmdLen = 0;
 
+enum RacePhase { RACE_IDLE, WAIT_GO, WAIT_DRAIN, RACING };
 struct RacePending {
   bool active = false;
-  bool competitor = false;
-  bool queued = false;
+  RacePhase phase = RACE_IDLE;
   uint16_t round = 0;
-  uint8_t coordinator = 0;
   uint32_t startedMs = 0;
-  uint32_t arbBefore = 0;
-  uint32_t txFailBefore = 0;
+  uint32_t arbBefore = 0, txFailBefore = 0, busBefore = 0, missedBefore = 0;
+  uint8_t queued = 0, peerRx = 0;
+  uint32_t peerRxMask = 0;
+  uint16_t localId = 0, remoteId = 0;
 };
 RacePending race;
+
 
 void event(const char *message) {
   Serial.printf("{\"type\":\"event\",\"message\":\"%s\"}\n", message);
@@ -99,7 +103,7 @@ bool queueFrame(const twai_message_t &frame) {
 uint8_t readyMask() {
   uint8_t mask = 0;
   const uint32_t now = millis();
-  for (uint8_t i = 0; i < 4; ++i) {
+  for (uint8_t i = 0; i < 2; ++i) {
     if (peerReady[i] && (i + 1 == node || now - peerSeenAt[i] < READY_TIMEOUT_MS)) {
       mask |= (1U << i);
     }
@@ -120,14 +124,14 @@ void sendStatus() {
   Serial.printf(
       "{\"type\":\"status\",\"node\":%u,\"id\":%u,\"bitrate\":%lu,"
       "\"mode\":\"%s\",\"state\":\"%s\",\"ready\":%s,\"ready_mask\":%u,"
-      "\"ids\":[%u,%u,%u,%u],\"arb_lost\":%lu,\"tec\":%lu,\"rec\":%lu,"
+      "\"ids\":[%u,%u],\"race_active\":%s,\"arb_lost\":%lu,\"tec\":%lu,\"rec\":%lu,"
       "\"bus_error\":%lu,\"tx_failed\":%lu,\"rx_missed\":%lu,"
       "\"tx_pending\":%lu,\"rx_pending\":%lu,\"tx_queued\":%lu,"
       "\"tx_reject\":%lu,\"rx_total\":%lu}\n",
       unsigned(node), unsigned(txId), (unsigned long)bitRate, modeName(),
       ok ? stateName(s.state) : "NOT_INSTALLED", ready ? "true" : "false",
       unsigned(readyMask()), unsigned(peerId[0]), unsigned(peerId[1]),
-      unsigned(peerId[2]), unsigned(peerId[3]),
+      race.active ? "true" : "false",
       (unsigned long)s.arb_lost_count, (unsigned long)s.tx_error_counter,
       (unsigned long)s.rx_error_counter, (unsigned long)s.bus_error_count,
       (unsigned long)s.tx_failed_count, (unsigned long)s.rx_missed_count,
@@ -137,7 +141,7 @@ void sendStatus() {
 }
 
 void hello() {
-  Serial.printf("{\"type\":\"hello\",\"version\":\"2.0\",\"node\":%u,\"id\":%u}\n",
+  Serial.printf("{\"type\":\"hello\",\"version\":\"2.3\",\"node\":%u,\"id\":%u}\n",
                 unsigned(node), unsigned(txId));
   sendStatus();
 }
@@ -146,8 +150,8 @@ bool installCan() {
   ready = false;
   periodicOn = false;
   burstRemaining = 0;
-  race.active = false;
-  for (uint8_t i = 0; i < 4; ++i) peerReady[i] = false;
+  race = RacePending{};
+  for (uint8_t i = 0; i < 2; ++i) peerReady[i] = false;
   if (twaiInstalled) {
     (void)twai_stop();
     esp_err_t e = twai_driver_uninstall();
@@ -180,7 +184,7 @@ bool installCan() {
 void announceReady() {
   if (!node || !twaiInstalled || twaiMode != TWAI_MODE_NORMAL) return;
   twai_message_t f = {};
-  f.identifier = ID_READY;
+  f.identifier = ID_READY + node - 1;
   f.data_length_code = 6;
   f.data[0] = MAGIC;
   f.data[1] = 'R';
@@ -193,13 +197,7 @@ void announceReady() {
 }
 
 bool validIds() {
-  for (uint8_t i = 0; i < 4; ++i) {
-    if (peerId[i] >= ID_READY) return false;
-    for (uint8_t j = i + 1; j < 4; ++j) {
-      if (peerId[i] == peerId[j]) return false;
-    }
-  }
-  return true;
+  return peerId[0] < ID_READY && peerId[1] < ID_READY && peerId[0] != peerId[1];
 }
 
 bool autoFrame(uint16_t round) {
@@ -219,71 +217,123 @@ bool autoFrame(uint16_t round) {
   return queueFrame(f);
 }
 
-void beginRace(uint16_t round, uint8_t coordinator, bool competitor) {
-  if (race.active) return;
+// Both nodes queue their own burst. ECU1 requests preparation, ECU2 sends GO
+// after draining old traffic. GO is followed immediately by ECU2's data burst.
+// ECU1 queues its burst on receiving GO. Exact first-bit simultaneity is not
+// assumed: sustained overlap at frame boundaries provides contention.
+void initRace(uint16_t round, uint8_t phase) {
+  race = RacePending{};
   race.active = true;
+  race.phase = static_cast<RacePhase>(phase);
   race.round = round;
-  race.coordinator = coordinator;
-  race.competitor = competitor;
-  race.queued = false;
+  race.localId = txId;
+  race.remoteId = peerId[2 - node];
   race.startedMs = millis();
+}
+void reportStart() {
+  Serial.printf("{\"type\":\"race_start\",\"round\":%u,\"coordinator\":1}\n", unsigned(race.round));
+}
+void abortRace(const char *why) {
+  race.active = false;
+  race.phase = RACE_IDLE;
+  ready = false;
+  setLocalPeer();
   twai_status_info_t s = {};
-  (void)getStatus(s);
+  if (getStatus(s) && s.state == TWAI_STATE_RUNNING && !s.msgs_to_tx) announceReady();
+  error(why);
+  sendStatus();
+}
+bool raceControl(uint16_t id, char kind, uint16_t round) {
+  twai_message_t f = {};
+  f.identifier = id;
+  f.data_length_code = 4;
+  f.data[0] = MAGIC; f.data[1] = kind;
+  f.data[2] = uint8_t(round >> 8); f.data[3] = uint8_t(round);
+  return queueFrame(f);
+}
+void queueRace(bool sendGo) {
+  twai_status_info_t s = {};
+  if (!getStatus(s) || s.state != TWAI_STATE_RUNNING || s.msgs_to_tx) {
+    abortRace("Race: controller not idle"); return;
+  }
   race.arbBefore = s.arb_lost_count;
   race.txFailBefore = s.tx_failed_count;
-  Serial.printf("{\"type\":\"race_start\",\"round\":%u,\"coordinator\":%u}\n",
-                unsigned(round), unsigned(coordinator));
-  if (competitor) race.queued = autoFrame(round);
-}
-
-void startRace() {
-  if (!node || !ready || twaiMode != TWAI_MODE_NORMAL || !twaiInstalled) {
-    error("Set NODE and READY in NORMAL mode first"); return;
+  race.busBefore = s.bus_error_count;
+  race.missedBefore = s.rx_missed_count;
+  race.startedMs = millis();
+  race.phase = RACING;
+  if (sendGo && !raceControl(ID_GO, 'G', race.round)) {
+    abortRace("Race: GO could not be queued"); return;
   }
-  if (readyMask() != 0x0F) { error("All four nodes must be READY"); return; }
-  if (!validIds()) { error("CAN IDs must be unique and less than 0x700"); return; }
-  if (race.active) { error("Previous race is still in progress"); return; }
-  twai_message_t f = {};
-  f.identifier = ID_START;
-  f.data_length_code = 5;
-  const uint16_t round = ++roundSequence;
-  f.data[0] = MAGIC;
-  f.data[1] = 'S';
-  f.data[2] = uint8_t(round >> 8);
-  f.data[3] = uint8_t(round);
-  f.data[4] = node;
-  if (!queueFrame(f)) { error("START could not be queued"); return; }
-  // Initiator transmits START but does NOT compete in this round.
-  beginRace(round, node, false);
+  // 24 data frames plus GO fit in the 32-entry TX queue; no USB printing here.
+  for (uint8_t i = 0; i < RACE_FRAMES; ++i) {
+    twai_message_t f = {};
+    f.identifier = race.localId; f.data_length_code = 8;
+    f.data[0] = 0xC3; f.data[1] = node;
+    f.data[2] = uint8_t(race.round >> 8); f.data[3] = uint8_t(race.round);
+    f.data[7] = i; // unique index 0..23; duplicates are not counted on RX
+    if (queueFrame(f)) ++race.queued;
+    else break;
+  }
+  reportStart();
+  sendStatus();
 }
-
-void finalizeRace() {
-  if (!race.active || millis() - race.startedMs < RESULT_DELAY_MS) return;
+void startRace() {
+  if (node != 1 || !ready || twaiMode != TWAI_MODE_NORMAL || !twaiInstalled) {
+    error("Only ECU 1 can START; both nodes must be NORMAL and READY"); return;
+  }
+  if (race.active) { error("Previous race is still in progress"); return; }
+  if (readyMask() != 0x03 || !validIds()) { error("Both nodes must be READY with distinct CAN IDs"); return; }
   twai_status_info_t s = {};
-  (void)getStatus(s);
+  if (!getStatus(s) || s.state != TWAI_STATE_RUNNING || s.msgs_to_tx) {
+    error("TX not idle; retry START"); return;
+  }
+  if (++roundSequence == 0) ++roundSequence;
+  initRace(roundSequence, WAIT_GO);
+  if (!raceControl(ID_START, 'S', race.round)) { abortRace("PREPARE could not be queued"); return; }
+  sendStatus();
+}
+void printRaceResult(uint16_t round, uint8_t n, uint16_t id, uint32_t lost,
+                     uint32_t failed, uint8_t flags, uint8_t rx) {
+  Serial.printf("{\"type\":\"race_result\",\"round\":%u,\"node\":%u,\"id\":%u,"
+                "\"arb_lost_delta\":%lu,\"tx_failed_delta\":%lu,\"competitor\":true,"
+                "\"queued\":%s,\"complete\":%s,\"clean\":%s,\"peer_rx\":%u,\"expected\":%u}\n",
+                unsigned(round), unsigned(n), unsigned(id), (unsigned long)lost, (unsigned long)failed,
+                (flags & 1) ? "true" : "false", (flags & 2) ? "true" : "false",
+                (flags & 4) ? "true" : "false", unsigned(rx), unsigned(RACE_FRAMES));
+}
+void finalizeRace() {
+  if (!race.active) return;
+  const uint32_t elapsed = millis() - race.startedMs;
+  twai_status_info_t s = {};
+  if (!getStatus(s) || s.state != TWAI_STATE_RUNNING) { abortRace("Race: CAN not running"); return; }
+  if (race.phase == WAIT_DRAIN && !s.msgs_to_tx) { queueRace(true); return; }
+  if (race.phase != RACING) {
+    if (elapsed >= 1500) abortRace("Race handshake timeout; set READY again");
+    return;
+  }
+  if (elapsed < RESULT_DELAY_MS || (s.msgs_to_tx && elapsed < 1500)) return;
   const uint32_t deltaArb = s.arb_lost_count - race.arbBefore;
   const uint32_t deltaFail = s.tx_failed_count - race.txFailBefore;
-  const uint8_t flags = (race.competitor ? 1 : 0) | (race.queued ? 2 : 0);
-  Serial.printf(
-      "{\"type\":\"race_result\",\"round\":%u,\"node\":%u,"
-      "\"id\":%u,\"arb_lost_delta\":%lu,\"tx_failed_delta\":%lu,"
-      "\"competitor\":%s,\"queued\":%s}\n",
-      unsigned(race.round), unsigned(node), unsigned(txId),
-      (unsigned long)deltaArb, (unsigned long)deltaFail,
-      race.competitor ? "true" : "false", race.queued ? "true" : "false");
+  const bool complete = !s.msgs_to_tx && !deltaFail && race.queued == RACE_FRAMES;
+  const bool clean = s.bus_error_count == race.busBefore && s.rx_missed_count == race.missedBefore;
+  const uint8_t flags = (race.queued == RACE_FRAMES ? 1 : 0) | (complete ? 2 : 0) | (clean ? 4 : 0);
+  printRaceResult(race.round, node, race.localId, deltaArb, deltaFail, flags, race.peerRx);
   twai_message_t f = {};
-  f.identifier = ID_RESULT;
+  f.identifier = ID_RESULT + node - 1;
   f.data_length_code = 8;
-  f.data[0] = MAGIC;
-  f.data[1] = 'V';
-  f.data[2] = node;
-  f.data[3] = uint8_t(race.round >> 8);
-  f.data[4] = uint8_t(race.round);
-  f.data[5] = uint8_t(deltaArb > 255 ? 255 : deltaArb);
-  f.data[6] = uint8_t(deltaFail > 255 ? 255 : deltaFail);
-  f.data[7] = flags;
-  (void)queueFrame(f);
+  f.data[0] = MAGIC; f.data[1] = 'V';
+  f.data[2] = uint8_t(race.round >> 8); f.data[3] = uint8_t(race.round);
+  f.data[4] = uint8_t(deltaArb > 255 ? 255 : deltaArb);
+  f.data[5] = uint8_t(deltaFail > 255 ? 255 : deltaFail);
+  f.data[6] = flags; f.data[7] = race.peerRx;
+  if (!s.msgs_to_tx) { if (!queueFrame(f)) error("Race result could not be queued"); }
+  else { ready = false; setLocalPeer(); error("Race TX timeout; reset CAN before retry"); }
   race.active = false;
+  race.phase = RACE_IDLE;
+  // Keep READY for another trial, but do not immediately send a heartbeat.
+  lastReadyMs = millis();
+  sendStatus();
 }
 
 void printFrame(const twai_message_t &f) {
@@ -306,36 +356,41 @@ void printFrame(const twai_message_t &f) {
 
 void handleFrame(const twai_message_t &f) {
   ++appRx;
-  if (!f.extd && !f.rtr && f.data[0] == MAGIC) {
-    if (f.identifier == ID_READY && f.data_length_code == 6 && f.data[1] == 'R') {
-      const uint8_t n = f.data[2];
-      if (n >= 1 && n <= 4) {
-        peerReady[n - 1] = (f.data[5] != 0);
-        peerId[n - 1] = (uint16_t(f.data[3]) << 8) | f.data[4];
-        peerSeenAt[n - 1] = millis();
-      }
-    } else if (f.identifier == ID_START && f.data_length_code == 5 && f.data[1] == 'S') {
-      const uint8_t starter = f.data[4];
-      if (starter >= 1 && starter <= 4 && starter != node && ready && !race.active) {
+  if (!f.extd && !f.rtr && f.data_length_code) {
+    if (f.data[0] == MAGIC) {
+      if (f.identifier >= ID_READY && f.identifier < ID_READY + 2 && f.data_length_code == 6 && f.data[1] == 'R') {
+        const uint8_t n = f.data[2];
+        if (n >= 1 && n <= 2 && n != node && f.identifier == uint32_t(ID_READY + n - 1)) {
+          peerReady[n - 1] = f.data[5] != 0;
+          peerId[n - 1] = (uint16_t(f.data[3]) << 8) | f.data[4];
+          peerSeenAt[n - 1] = millis();
+        }
+      } else if (f.identifier == ID_START && f.data_length_code == 4 && f.data[1] == 'S') {
+        if (node == 2 && ready && !race.active && readyMask() == 3 && validIds()) {
+          initRace((uint16_t(f.data[2]) << 8) | f.data[3], WAIT_DRAIN);
+        }
+      } else if (f.identifier == ID_GO && f.data_length_code == 4 && f.data[1] == 'G') {
+        if (node == 1 && race.active && race.phase == WAIT_GO && race.round == ((uint16_t(f.data[2]) << 8) | f.data[3])) {
+          queueRace(false);
+        }
+      } else if (f.identifier >= ID_RESULT && f.identifier < ID_RESULT + 2 && f.data_length_code == 8 && f.data[1] == 'V') {
+        const uint8_t n = uint8_t(f.identifier - ID_RESULT + 1);
         const uint16_t round = (uint16_t(f.data[2]) << 8) | f.data[3];
-        beginRace(round, starter, true);
-      }
-    } else if (f.identifier == ID_RESULT && f.data_length_code == 8 && f.data[1] == 'V') {
-      const uint8_t n = f.data[2];
-      const uint16_t round = (uint16_t(f.data[3]) << 8) | f.data[4];
-      if (n >= 1 && n <= 4) {
-        Serial.printf(
-            "{\"type\":\"race_result\",\"round\":%u,\"node\":%u,"
-            "\"id\":%u,\"arb_lost_delta\":%u,\"tx_failed_delta\":%u,"
-            "\"competitor\":%s,\"queued\":%s}\n",
-            unsigned(round), unsigned(n), unsigned(peerId[n - 1]),
-            unsigned(f.data[5]), unsigned(f.data[6]),
-            (f.data[7] & 1) ? "true" : "false",
-            (f.data[7] & 2) ? "true" : "false");
+        if (n != node && round == race.round && round && race.phase != WAIT_GO && race.phase != WAIT_DRAIN) {
+          printRaceResult(round, n, race.remoteId, f.data[4], f.data[5], f.data[6], f.data[7]);
+        }
       }
     }
+    if (race.active && race.phase == RACING && f.identifier == race.remoteId && f.data_length_code == 8 &&
+        f.data[0] == 0xC3 && f.data[1] == 3 - node &&
+        ((uint16_t(f.data[2]) << 8) | f.data[3]) == race.round &&
+        f.data[4] == 0 && f.data[5] == 0 && f.data[6] == 0 && f.data[7] < RACE_FRAMES) {
+      const uint32_t bit = uint32_t(1) << f.data[7];
+      if (!(race.peerRxMask & bit)) { race.peerRxMask |= bit; ++race.peerRx; }
+    }
   }
-  if (monitorOn) printFrame(f);
+  // Suppress per-frame USB output during the time-sensitive trial. Counters still run.
+  if (monitorOn && !race.active) printFrame(f);
 }
 
 bool parseNum(const char *s, uint8_t base, uint32_t &v) {
@@ -353,10 +408,15 @@ void command(char *input) {
   char *arg = strtok(nullptr, " \t");
   if (!strcmp(op, "HELLO")) { hello(); return; }
   if (!strcmp(op, "STATUS")) { sendStatus(); return; }
+  if (race.active && strcmp(op, "MONITOR")) { error("Race active; wait for result"); return; }
+  if (ready && (!strcmp(op, "SEND") || !strcmp(op, "PERIOD") || !strcmp(op, "BURST"))) {
+    error("Turn READY OFF before normal transmissions"); return;
+  }
   if (!strcmp(op, "NODE")) {
     uint32_t val = 0;
-    if (!parseNum(arg, 10, val) || val < 1 || val > 4) { error("NODE 1..4 expected"); return; }
+    if (!parseNum(arg, 10, val) || val < 1 || val > 2) { error("NODE 1..2 expected"); return; }
     if (ready) { ready = false; announceReady(); }
+    if (node != val) { for (uint8_t i = 0; i < 2; ++i) peerReady[i] = false; }
     node = uint8_t(val);
     txId = DEFAULT_IDS[node - 1];
     prefs.putUChar("node", node);
@@ -377,8 +437,14 @@ void command(char *input) {
   if (!strcmp(op, "READY")) {
     if (!node || twaiMode != TWAI_MODE_NORMAL) { error("Set NODE and NORMAL mode"); return; }
     if (!arg || (strcmp(arg, "ON") && strcmp(arg, "OFF"))) { error("READY ON|OFF expected"); return; }
+    if (!strcmp(arg, "ON")) {
+      periodicOn = false; burstRemaining = 0;
+      twai_status_info_t s = {};
+      if (!getStatus(s) || s.state != TWAI_STATE_RUNNING || s.msgs_to_tx) {
+        error("Wait for TX to drain, then set READY again"); return;
+      }
+    }
     ready = !strcmp(arg, "ON");
-    if (ready) { periodicOn = false; burstRemaining = 0; }
     setLocalPeer();
     announceReady();
     sendStatus();
@@ -480,6 +546,7 @@ void pollCan() {
   uint32_t alerts = 0;
   if (twai_read_alerts(&alerts, 0) == ESP_OK) {
     if (alerts & TWAI_ALERT_BUS_OFF) {
+      if (race.active) abortRace("Race aborted: BUS_OFF");
       ready = false;
       periodicOn = false;
       burstRemaining = 0;
@@ -495,7 +562,10 @@ void pollCan() {
 
 void pollTasks() {
   const uint32_t now = millis();
-  if (ready && now - lastReadyMs >= READY_INTERVAL_MS && !race.active) announceReady();
+  if (ready && now - lastReadyMs >= READY_INTERVAL_MS && !race.active) {
+    twai_status_info_t s = {};
+    if (getStatus(s) && s.state == TWAI_STATE_RUNNING && !s.msgs_to_tx) announceReady();
+  }
   finalizeRace();
   if (periodicOn && !race.active && now - lastPeriodMs >= periodMs) {
     lastPeriodMs = now;
@@ -513,7 +583,7 @@ void setup() {
   delay(400);
   prefs.begin("sisk-can", false);
   node = prefs.getUChar("node", 0);
-  if (node > 4) node = 0;
+  if (node > 2) node = 0;
   if (node) txId = DEFAULT_IDS[node - 1];
   setLocalPeer();
   (void)installCan();

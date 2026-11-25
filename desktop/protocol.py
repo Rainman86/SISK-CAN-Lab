@@ -26,7 +26,7 @@ def decode_line(line: bytes | str) -> dict | None:
 
 
 def parse_id(value: str) -> int:
-    """Students enter CAN IDs as HEX. 0x700..0x702 are reserved for control."""
+    """Students enter CAN IDs as HEX. 0x700..0x705 are reserved for control."""
     raw = value.strip()
     if not raw:
         raise ValueError("Podaj identyfikator CAN.")
@@ -80,15 +80,31 @@ def make_send_command(can_id: int, payload: bytes) -> str:
 
 
 def ready_mask_to_bools(mask: int) -> list[bool]:
-    return [bool(mask & (1 << i)) for i in range(4)]
+    return [bool(mask & (1 << i)) for i in range(2)]
 
 
 def can_start(mask: int, ids: list[int], mode: str, node: int) -> bool:
     return (
-        mask == 0b1111
-        and len(ids) == 4
-        and len(set(ids)) == 4
+        mask == 0b11
+        and len(ids) == 2
+        and len(set(ids)) == 2
         and all(0 <= can_id < 0x700 for can_id in ids)
         and mode == "normal"
-        and 1 <= node <= 4
+        and node == 1  # ECU1 coordinates; both nodes compete.
     )
+
+
+def race_summary(results: dict[int, dict]) -> str:
+    if set(results) != {1, 2}:
+        return "Oczekiwanie na wyniki obu ECU…"
+    rows = list(results.values())
+    if not all(r.get("queued") and r.get("complete") and r.get("clean")
+               and r.get("expected") == 24 and r.get("peer_rx") == 24
+               and r.get("tx_failed_delta") == 0 for r in rows):
+        return "Próba niepełna lub błędy CAN — sprawdź diagnostykę i powtórz."
+    high, low = sorted(rows, key=lambda r: r["id"])
+    if high.get("arb_lost_delta", 0) == 0 and low.get("arb_lost_delta", 0) > 0:
+        return f"Arbitraż potwierdzony: ECU {high['node']} (0x{high['id']:03X}) ma wyższy priorytet."
+    if any(r.get("arb_lost_delta", 0) for r in rows):
+        return "Wykryto arbitraż, ale wynik nietypowy — sprawdź obcy ruch i powtórz."
+    return "48 ramek wymienionych, ale brak utraty arbitrażu — powtórz próbę."

@@ -2,187 +2,99 @@
 
 **Autor projektu / opiekun repozytorium:** Bartosz Franczyk (Rainman86).
 
-Firmware v2.0 · GUI v2.2.
+**Wersja 2.3: firmware 2.3 + GUI 2.3, dokładnie dwa ECU.**
 
-Firmware pozostaje w wersji 2.0. Nie trzeba ponownie flashować. GUI v2.2 usuwa błąd Tkinter `KeyError: popdown`, zabezpiecza pętlę zdarzeń przed zatrzymaniem i nie nadpisuje wyborów użytkownika przy każdym statusie. W oknie tytułowym widnieje v2.2. Testy automatyczne GUI wykonano w Linux/Xvfb; podstawową komunikację na Windows z fizycznym CAN potwierdzono później.
+Wersja bazowa (firmware 2.0, GUI 2.2) została sprawdzona na dwóch fizycznych XIAO przez autora projektu. Wersja 2.3 zmienia mechanizm arbitrażu, READY i format wyników; wymaga wgrania nowego firmware na obie płytki i użycia nowego GUI. Autor projektu potwierdził działanie arbitrażu wersji 2.3 na dwóch fizycznych XIAO i zaakceptował publikację.
 
-**Test dwóch węzłów:** ustaw ECU 1 i ECU 2 w zakładce Diagnostyka, kliknij Zapisz ECU, sprawdź nagłówki okien. Ustaw NORMAL i 250 kbit/s. W Nadawaniu wyślij ID 123, dane 01 02 03 04. W drugim oknie Monitor CAN ma pokazać tę ramkę. Jeżeli nie, sprawdź TEC, REC, bus_error, tx_pending, rx_total i log USB. Tryb START nadal wymaga czterech ECU.
+## Sprzęt
 
+Dwa XIAO ESP32-C3, dwa transceivery VP230 / SN65HVD230, dwa kable USB-C i przewody CANH, CANL, GND. Każda płytka może być podłączona do osobnego komputera albo do dwóch portów COM tego samego laptopa.
 
-**Kompletny prototyp:** jedna aplikacja desktopowa Python na czterech komputerach, jeden firmware Arduino na czterech XIAO ESP32-C3 i wspólna przewodowa magistrala CAN.
-
-> **Status:** podstawowa komunikacja CAN dwóch fizycznych węzłów XIAO ESP32-C3 została potwierdzona przez autora projektu. Firmware uruchomiono z Arduino-ESP32 3.3.12. Test pełnej sieci czterech ECU i eksperymentu arbitrażu pozostaje do wykonania.
-
-## Zawartość
-
-```text
-SISK-CAN-Lab/
-  firmware/SISK_CAN_Lab_v2/SISK_CAN_Lab_v2.ino  - firmware dla XIAO ESP32-C3
-  desktop/can_gui.py           - GUI Windows/Linux (Tkinter)
-  desktop/protocol.py          - parser JSON i walidacja komend
-  desktop/requirements.txt     - tylko pyserial (dla USB)
-  desktop/tests/                - testy parsera i GUI
-  diagnostics/                  - szkice do diagnostyki GPIO
-  URUCHOM_WINDOWS.bat
-  DEMO_WINDOWS.bat
-  README.md
-```
-
-### Dlaczego Tkinter?
-
-Ostatecznie użyliśmy standardowego **Tkinter/ttk** zamiast planowanego PySide6. Zależało nam na szybkim uruchomieniu na czterech komputerach laboratoryjnych i małej liczbie zależności. GUI ma wszystkie potrzebne funkcje; później można przenieść wygląd do Qt bez zmian protokołu USB/CAN.
-
-## 1. Podłączenie XIAO do transceivera
-
-| XIAO ESP32-C3 | Waveshare SN65HVD230 CAN Board |
+| XIAO | Transceiver |
 |---|---|
-| D4 / GPIO6 | CAN TX (D) |
-| D5 / GPIO7 | CAN RX (R) |
+| D4 / SDA / GPIO6 | TX (D, wejście nadajnika) |
+| D5 / SCL / GPIO7 | RX (R, wyjście odbiornika) |
 | 3V3 | 3.3V |
 | GND | GND |
 
-Połączyć liniowo wszystkie węzły: CANH↔CANH, CANL↔CANL i wspólne GND. Każde XIAO może być zasilane z własnego portu USB komputera.
+**Nie używać D6/D7 (UART TX/RX).** Połączyć CANH–CANH, CANL–CANL, GND–GND. Nie łączyć wyjść 3V3 obu XIAO. Oba fabryczne rezystory terminujące 120 Ω pozostają w układzie; między CANH i CANL przy wyłączonym zasilaniu powinno być około 60 Ω. Nie podłączać ani nie odłączać przewodów przy włączonym zasilaniu.
 
-**Uwaga na pinout:** D4 i D5 to SDA i SCL. Piny oznaczone TX/RX na XIAO (D6/D7) nie są używane przez CAN.
+## Instalacja
 
-**Terminacja:** rezystory 120 Ω tylko na dwóch końcach magistrali. W module Waveshare SN65HVD230 CAN Board rezystor terminujący R2 jest wlutowany fabrycznie; w dwóch środkowych transceiverach trzeba go odlutować (po potwierdzeniu rewizji płytki). Przy wyłączonym zasilaniu zmierzyć między CANH i CANL około 60 Ω. Nie podawać 5 V na 3,3 V modułu.
+1. W Arduino IDE wybrać `XIAO_ESP32C3` (pakiet esp32 by Espressif Systems; wersja 3.3.12 była używana do testów bazowych), USB CDC On Boot: Enabled. Otworzyć `firmware/SISK_CAN_Lab_v2/SISK_CAN_Lab_v2.ino` (nazwa ścieżki zachowana dla zgodności z repo; po uruchomieniu firmware zgłasza **2.3**).
+2. Wgrać identyczny plik na oba XIAO. Zamknąć Serial Monitor.
+3. Uruchomić `URUCHOM_WINDOWS.bat` dwukrotnie lub w dwóch oknach CMD z katalogu projektu:
 
-## 2. Wgranie firmware
-
-1. W Arduino IDE zainstalować **esp32 by Espressif Systems**.
-2. Wybrać płytkę **Seeed Studio XIAO ESP32C3** oraz właściwy port USB.
-3. Otworzyć `firmware/SISK_CAN_Lab_v2/SISK_CAN_Lab_v2.ino`, wgrać identyczny szkic na wszystkie cztery moduły.
-4. Firmware nie wymaga instalowania ArduinoJson — z PC rozmawia przez USB tekstowymi komendami i liniami JSON.
-5. Port USB pracuje z prędkością logiczną 115200 b/s; magistrala CAN domyślnie 250 kbit/s.
-6. Na pierwszym połączeniu każdego ECU ustawić w GUI własny numer od 1 do 4 (zakładka Diagnostyka). Numer ECU zostanie zapisany w pamięci NVS i przetrwa restart.
-
-**Ważne:** firmware z poprzedniej wersji v1.0 nie obsługuje nowego protokołu JSON i nie jest kompatybilny z nowym GUI. Należy wgrać v2.0 na wszystkie cztery węzły.
-
-## 3. Instalacja aplikacji Windows
-
-Na czterech komputerach wystarczy Python 3.10+ z Tkinter (standardowa instalacja Pythona na Windows). W terminalu w katalogu rozpakowanego projektu:
-
-```powershell
-py -m pip install -r desktop/requirements.txt
-py desktop/can_gui.py
+```cmd
+py -m pip install -r desktop\requirements.txt
+py desktop\can_gui.py
 ```
 
-Lub użyć `URUCHOM_WINDOWS.bat` (po zainstalowaniu `pyserial`).
+4. Wybrać odpowiednie porty COM i połączyć. W Diagnostyce przypisać jednoznacznie ECU 1 i ECU 2; numer zapisuje się do NVS. Ustawić oba w NORMAL, 250 kbit/s.
 
-Na komputerze bez XIAO można uruchomić **DEMONSTRACJĘ**:
+W tytule okna tej wersji pozostaje oznaczenie `v2.3 TEST`, ponieważ publikowany jest ten sam kod, który sprawdzono na sprzęcie.
 
-```powershell
-py desktop/can_gui.py --demo
-```
+Bez sprzętu: `DEMO_WINDOWS.bat` lub `py desktop\can_gui.py --demo`. Demo symuluje wynik, nie mierzy CAN. START w demo jest na ECU 1.
 
-albo `DEMO_WINDOWS.bat`. W oknie pojawia się oznaczenie **TRYB DEMO**; wszystkie jego liczniki i ramki są symulowane i nie mogą być użyte jako wyniki pomiarowe.
+## TEST A — zwykła komunikacja
 
-### Opcjonalny plik .exe
+1. READY obu ECU wyłączone.
+2. Z ECU 1 w zakładce Nadawanie wysłać ID `123`, dane `01 02 03 04`. Na ECU 2 w Monitor CAN oczekiwać ID 0x123, DLC 4, identyczne dane.
+3. Powtórzyć w drugą stronę. Sprawdzić, że TX pending wraca do 0, a TEC/REC i bus_error nie rosną.
+4. Można testować transmisję cykliczną i generator obciążenia tak jak w 2.2. Przed arbitrażem zatrzymać ruch i odczekać aż kolejki TX się opróżnią. READY ON również zatrzymuje generatory, ale nie usuwa starych ramek z kolejki.
 
-Na komputerze z Windows można zbudować plik EXE:
+## TEST B — arbitraż dwóch ECU
 
-```powershell
-py -m pip install pyinstaller
-py -m PyInstaller --onefile --windowed --name SISK_CAN_Lab desktop/can_gui.py
-```
+1. W zakładce Arbitraż ECU 1 ustawić ID `100`, ECU 2 `200` (HEX) i kliknąć Ustaw ID w każdym oknie.
+2. Kliknąć Ustaw READY w obu oknach. Poczekać na 2/2 READY. Oba ECU muszą pracować w NORMAL z różnymi ID. READY wygasa dla odłączonego peera po ok. 2,6 s.
+3. Kliknąć START **na ECU 1**. ECU 2 ma START nieaktywny, lecz bierze pełny udział w rywalizacji.
+4. W ciągu około 0,5–2 s oczekiwać dwóch wierszy wyników w każdym oknie. Każdy ECU próbuje wysłać 24 ramki, z unikatowym numerem 0–23 i numerem próby w payloadzie. Oczekiwane `TX kolejka=24/24`, `TX zakończone=TAK`, `RX od peer=24/24`, `TX failed Δ=0`.
+5. Jeżeli ECU 2 ma wzrost `arb_lost_delta`, ECU 1 nie ma wzrostu, a obie serie odebrano poprawnie, potwierdzamy arbitraż na korzyść ID 0x100. Nie oczekiwać konkretnej liczby przegranych: zależy od timingu.
+6. Zamienić priorytety: ECU 1 ID `300`, ECU 2 ID `100`. Zmiana ID kasuje READY lokalnego ECU; uzyskać ponownie 2/2 READY i kliknąć START na ECU 1. Oczekiwać odwrotnego wyniku.
+7. Powtórzyć 3–5 razy. Ustawić oba ID identyczne — START ma być zablokowany. Cofnąć READY jednego ECU — START ma być zablokowany. Po zakończeniu prób wyłączyć READY w obu oknach, aby wrócić do normalnego nadawania.
 
-Wynik znajduje się w `dist/SISK_CAN_Lab.exe`. Pakiet **nie zawiera gotowego pliku EXE**: nie kompilowaliśmy go na Windows.
+**Istotne:** pierwsza ramka nie musi należeć do ECU o niższym ID. Arbitraż działa tylko, gdy żądania transmisji konkurują na granicy ramek; nie przerywa ramki już nadawanej. Nie używamy kolejności odbioru na laptopie jako dowodu. Gdy oba liczniki arb_lost_delta wynoszą 0, wynik oznacza brak wykazania arbitrażu, nawet jeśli 48 ramek dotarło. W czasie krótkiej próby monitor per-frame jest wstrzymany, aby USB nie zakłócało harmonogramu. Liczniki i odbiór działają nadal.
 
-## 4. Pierwsze uruchomienie — TEST A, dwa ECU
+### Mechanizm próby
 
-1. Podłączyć tylko dwa transceivery z terminacją po obu końcach; pozostałe odłączyć.
-2. Uruchomić GUI na pierwszym i drugim PC. Wybierać kolejno port COM/tty i kliknąć **Połącz**.
-3. W zakładce **Diagnostyka** ustawić numer ECU 1 na pierwszym komputerze i ECU 2 na drugim.
-4. Oba moduły ustawić `250 kbit/s` i tryb `NORMAL`.
-5. W zakładce **Monitor CAN** pozostawić monitor włączony.
-6. Z pierwszego PC nadać ID `123`, payload `01 02 03 04`.
-7. Na drugim PC oczekujemy ramki ID `0x123`, DLC = 4, DATA `01 02 03 04`.
-8. Zweryfikować, że `TX queued` w logach nie jest tym samym co fizycznie potwierdzony ACK.
+ECU 1 wysyła PREPARE i czeka na GO. ECU 2 zatrzymuje heartbeat READY, opróżnia pozostałą kolejkę i wysyła GO oraz natychmiast kolejkuje 24 ramki danych. Po odebraniu GO ECU 1 kolejkuje swoje 24 ramki. Powstaje nakładający się ruch obu węzłów. Identyfikator niższy liczbowo wygrywa jednoczesny arbitraż standardowych ramek. Nie ma dodatkowej linii GPIO, gwarancji idealnej synchronizacji pierwszego bitu ani trzeciego ECU.
 
-## 5. Eksperyment arbitrażu — TEST B, cztery ECU
+Liczniki TWAI zapisywane są przed serią i odejmowane po niej, przed wysłaniem wyników. Wynik zawiera liczbę odebranych unikatowych ramek peera (maska indeksów), informację o przyjęciu całej serii i opróżnieniu kolejki, przyrost utrat arbitrażu oraz błędów TX. Flaga clean oznacza brak przyrostu bus_error i rx_missed w oknie pomiarowym. Ostateczne potwierdzenie wymaga obu raportów z 24/24 RX i braku błędów. Liczniki raportowane przez drugi ECU są ograniczone do 255 w ramce kontrolnej; lokalny wynik ma pełną szerokość. Handshake ma timeout, a niepełne wyniki są oznaczane. START jest dostępny tylko na ECU 1, by uniknąć wyścigu dwóch koordynatorów.
 
-1. Połączyć wszystkie cztery ECU na jednej magistrali zgodnie z zasadą dwóch terminatorów.
-2. Ustawić na komputerach numery ECU 1, 2, 3, 4; każdy z innym identyfikatorem ramki. Domyślne: `0x100`, `0x200`, `0x300`, `0x080`.
-3. Upewnić się, że wszystkie moduły działają przy tym samym bitrate `250 kbit/s` i w trybie `NORMAL`.
-4. W zakładce **Arbitraż** wybrać identyfikator ramki, kliknąć **Ustaw ID**.
-5. Na każdym komputerze kliknąć **Ustaw READY**. XIAO nadaje ramkę informującą inne ECU o gotowości. Gotowość odnawiana jest co 700 ms, a brak węzła wykrywany jest po około 2,6 s.
-6. Zaczekać, aż każdy komputer pokaże **4/4 READY** i unikalne ID. Gdy tak nie jest, przycisk START pozostaje zablokowany.
-7. Na jednym komputerze kliknąć **START ARBITRAŻU**. To ECU pełni rolę koordynatora (wysyła START), a **pozostałe trzy są uczestnikami rywalizacji**.
-8. Po około 350 ms każdy węzeł wysyła podsumowanie próby. GUI pokazuje zmianę `arb_lost` i `tx_failed` dla poszczególnych ECU.
-9. Powtarzać doświadczenie, zmieniając ID i komputer pełniący rolę START.
+### ID protokołu kontrolnego (standard CAN)
 
-**Ograniczenie metody:** START jest ramką CAN, a węzły reagują na nią programowo; nie jest to sprzętowe równoczesne wyzwolenie. Nie każda próba powoduje rzeczywisty arbitraż. Jedynym dowodem utraty arbitrażu jest wzrost licznika `arb_lost` lub pomiar przebiegów oscyloskopem/analizatorem CAN. Nie należy wnioskować o przegranej arbitrażu na podstawie późniejszego czasu odbioru ramki.
-
-**Dla wszystkich czterech rywalizujących ECU naraz** zalecany jest dodatkowy wspólny sygnał wyzwalający GPIO lub piąty węzeł koordynatora; to rozszerzenie stanowiska, którego v2.0 jeszcze nie realizuje.
-
-## 6. Pozostałe ćwiczenia
-
-### Monitorowanie
-
-Zakładka **Monitor CAN** wyświetla znaczniki czasu, ID, format STD/EXT, DLC i payload. Umożliwia filtrowanie po ID, pauzę wyświetlania i eksport do CSV (ostatnie 3000 zarejestrowanych ramek). Filtr jest **programowy po stronie GUI**, nie ustawia sprzętowego filtra TWAI.
-
-### Nadawanie i obciążenie
-
-Zakładka **Nadawanie** umożliwia ręczne wpisanie do 8 bajtów HEX, transmisję okresową 10–60000 ms oraz serię do 1000 prób nadawania. Przy dużym obciążeniu wyłączyć monitor, by komunikacja USB nie ograniczała wydajności.
-
-### Błędy
-
-Zakładka **Diagnostyka** zawiera liczniki `arb_lost`, `bus_error`, `tx_failed`, TEC, REC, kolejkowanie RX/TX i stan `BUS_OFF`. Tryb `LISTEN` nie nadaje ACK ani żadnych ramek. Przy badaniu braku ACK pozostawić tylko jeden normalny nadajnik i jeden węzeł listen-only; zachować poprawną terminację. Nie zwierać CANH z CANL i nie zakładać, że brak ACK zawsze wymusi Bus-Off.
-
-## 7. Protokół PC ↔ XIAO
-
-GUI nadaje w USB polecenia tekstowe zakończone znakiem nowej linii:
-
-| Polecenie | Cel |
+| ID | Funkcja |
 |---|---|
-| `HELLO`, `STATUS` | Informacja o wersji i diagnostyka |
-| `NODE 1` ... `NODE 4` | Numer ECU (zapisywany w NVS) |
-| `ID 100` | Ustawienie standardowego ID HEX poniżej `0x700` |
-| `READY ON`, `READY OFF` | Ogłoszenie gotowości na magistrali |
-| `START` | Próba rozpoczęcia eksperymentu (po 4/4 READY) |
-| `MONITOR ON/OFF` | Przesyłanie ramek do PC |
-| `SEND 123 01 02 03` | Pojedyncza ramka |
-| `PERIOD 100`, `PERIOD OFF` | Nadawanie cykliczne |
-| `BURST 100`, `BURST STOP` | Generator serii |
-| `MODE NORMAL/LISTEN` | Tryb pracy TWAI |
-| `BITRATE 125/250/500` | kbit/s |
-| `RECOVER` | Recovery po Bus-Off |
+| 0x700 | READY ECU 1 |
+| 0x701 | READY ECU 2 |
+| 0x702 | PREPARE (ECU 1) |
+| 0x703 | GO (ECU 2) |
+| 0x704 | RESULT ECU 1 |
+| 0x705 | RESULT ECU 2 |
 
-XIAO wysyła linie JSON, np.:
+Identyfikatory użytkownika 0x000–0x6FF. Oddzielne ID READY i RESULT zapobiegają normalnej kolizji ramek sterujących z jednakowym identyfikatorem i różnymi danymi. Dwa węzły muszą mieć różne numery ECU. Nie mieszać firmware 2.0 i 2.3.
 
-```json
-{"type":"frame","ts_ms":15230,"id":291,"ext":false,"rtr":false,"dlc":3,"data":"01 02 03"}
-```
+## Pozostałe funkcje
 
-System READY/START/RESULT używa zarezerwowanych ID CAN:
+Monitor CAN (filtr programowy, CSV ostatnich 3000 ramek); nadawanie ręczne, cykliczne (10–60000 ms), burst (1–1000); diagnostyka TEC/REC, bus_error, arb_lost, tx_pending i Bus-Off; tryby NORMAL/LISTEN, 125/250/500 kbit/s. Normalne nadawanie jest blokowane podczas READY — wyłączyć READY przed testem ruchu. Zmiana bitrate/trybu reinstaluje kontroler; podczas próby konfiguracja jest blokowana. LISTEN nie potwierdza ACK.
 
-| ID | Znaczenie | Format danych |
-|---|---|---|
-| `0x700` | READY | magic `A5`, typ `R`, numer ECU, ID ramki, READY |
-| `0x701` | START | magic `A5`, typ `S`, numer próby, ECU koordynatora |
-| `0x702` | RESULT | magic `A5`, typ `V`, ECU, numer próby, licznik lost, licznik failed, flagi |
+## Testy oprogramowania
 
-Standardowe dane ćwiczeniowe używają ID `0x000–0x6FF`. W wiadomościach automatycznych pole `data[0]` = `0xC3`, `data[1]` = numer ECU, `data[2..3]` = numer próby (0 dla trybu cyklicznego), `data[4..7]` = licznik sekwencji.
-
-## 8. Testy automatyczne
-
-```powershell
+```cmd
 py -m unittest discover -s desktop/tests -v
 ```
 
-Testuje parser JSON/HEX, walidację ramki, warunek 4/4 READY, zakaz duplikatów ID i działanie symulatora handshake/result.
+15 testów Pythona, w tym 6 GUI Tkinter z wirtualnym ekranem Linux, sprawdza parser, blokady START, demo, raporty i wcześniejsze regresje GUI. Dodatkowy test C++ na modelu dwóch kolejek i arbitrażu wg CAN ID:
 
-## 9. Źródła techniczne
+```sh
+g++ -std=c++17 -Wall -Wextra -I firmware/tests/mock firmware/tests/mock_bus.cpp -o /tmp/sisk_mock
+/tmp/sisk_mock
+```
 
-- [Espressif — TWAI dla ESP32-C3](https://docs.espressif.com/projects/esp-idf/en/v5.4/esp32c3/api-reference/peripherals/twai.html)
-- [Seeed Studio — XIAO ESP32-C3](https://wiki.seeedstudio.com/XIAO_ESP32C3_Getting_Started/)
-- [Waveshare — moduł SN65HVD230](https://www.waveshare.com/wiki/SN65HVD230_CAN_Board)
-- [Schemat Waveshare (R2 = 120 Ω)](https://files.waveshare.com/upload/c/c5/SN65HVD230-CAN-Board-Schematic.pdf)
+Test hostowy obejmuje wymianę ręcznej ramki, dwa READY, blokadę START na ECU 2, wielokrotne próby i obie kolejności priorytetów, unikatowe ID. Nie emuluje krzemu TWAI ani timingu. Testy hostowe nie zastępują kompilacji i pomiarów sprzętowych. Działanie arbitrażu na dwóch fizycznych XIAO zostało następnie potwierdzone przez autora; szczegółowych liczników z tych prób nie archiwizowano w repozytorium.
 
-## Poprawka 2.1: brak portów COM w GUI
+## Źródła techniczne
 
-Na Windows uruchamiaj `URUCHOM_WINDOWS.bat` (korzysta z launchera `py`).
-Ręcznie: `py -m pip install pyserial`, potem `py desktop\can_gui.py`.
-Przycisk `Odśwież` ponownie wykrywa porty, a pole portu pozwala ręcznie wpisać `COM10` lub `COM11`.
-Jeśli Arduino Serial Monitor jest otwarty, zamknij go przed połączeniem z GUI.
-Biblioteka `pyserial` musi być zainstalowana w tym samym interpreterze Pythona, który uruchamia GUI.
+- Espressif TWAI: https://docs.espressif.com/projects/esp-idf/en/v5.4/esp32c3/api-reference/peripherals/twai.html
+- Seeed XIAO ESP32-C3: https://wiki.seeedstudio.com/XIAO_ESP32C3_Getting_Started/
+- TI SN65HVD230: https://www.ti.com/product/SN65HVD230

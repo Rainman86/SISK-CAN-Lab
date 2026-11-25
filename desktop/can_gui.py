@@ -1,4 +1,4 @@
-"""SISK CAN Laboratory v2.0 - desktop GUI for four XIAO ESP32-C3 nodes.
+"""SISK CAN Laboratory v2.3 - desktop GUI for two XIAO ESP32-C3 nodes.
 
 Run: python can_gui.py
 Demo without hardware: python can_gui.py --demo
@@ -18,7 +18,7 @@ from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from protocol import can_start, decode_line, make_send_command, parse_filter_id, parse_id, parse_payload, ready_mask_to_bools
+from protocol import can_start, decode_line, make_send_command, parse_filter_id, parse_id, parse_payload, ready_mask_to_bools, race_summary
 
 
 BG = "#101928"
@@ -78,12 +78,13 @@ class DemoLink:
 
     def __init__(self, root: tk.Tk, incoming: queue.Queue):
         self.root, self.incoming = root, incoming
-        self.node, self.can_id, self.mode, self.rate = 2, 0x200, "normal", 250000
+        self.node, self.can_id, self.mode, self.rate = 1, 0x100, "normal", 250000
         self.ready = False
-        self.others_ready = [False, False, False, False]
-        self.ids = [0x100, 0x200, 0x300, 0x080]
+        self.others_ready = [False, False]
+        self.ids = [0x100, 0x200]
         self.arb_count = 0
         self.round_no = 0
+        self.race_active = False
         self._alive = True
         self.root.after(550, self._seed_peers)
         self.root.after(1200, self._simulate_traffic)
@@ -91,7 +92,7 @@ class DemoLink:
     def _seed_peers(self):
         if not self._alive:
             return
-        self.others_ready = [True, False, True, True]
+        self.others_ready = [False, True]
         self.send("STATUS")
 
     def _emit(self, data: dict):
@@ -105,7 +106,7 @@ class DemoLink:
         self._emit({
             "type": "status", "node": self.node, "id": self.can_id,
             "bitrate": self.rate, "mode": self.mode, "state": "RUNNING",
-            "ready": self.ready, "ready_mask": mask, "ids": list(self.ids),
+            "ready": self.ready, "ready_mask": mask, "ids": list(self.ids), "race_active": self.race_active,
             "arb_lost": self.arb_count, "tec": 0, "rec": 0, "bus_error": 0,
             "tx_failed": 0, "rx_missed": 0, "tx_pending": 0, "rx_pending": 0,
             "tx_queued": 12, "tx_reject": 0, "rx_total": 160,
@@ -129,7 +130,7 @@ class DemoLink:
         if cmd == "HELLO":
             self._emit({"type": "hello", "version": "DEMO", "node": self.node, "id": self.can_id})
         elif cmd == "NODE" and len(parts) == 2:
-            self.node = int(parts[1]); self.can_id = [0x100, 0x200, 0x300, 0x080][self.node - 1]
+            self.node = int(parts[1]); self.can_id = [0x100, 0x200][self.node - 1]
             self.ready = False
         elif cmd == "ID" and len(parts) == 2:
             self.can_id = int(parts[1], 16); self.ready = False
@@ -141,10 +142,11 @@ class DemoLink:
             self.mode = parts[1].lower(); self.ready = False
         elif cmd == "START":
             mask = sum(1 << i for i, val in enumerate(self.others_ready) if val)
-            if not can_start(mask, self.ids, self.mode, self.node):
-                self._emit({"type": "error", "message": "DEMO: wszystkich czterech musi być READY"})
+            if self.race_active or not can_start(mask, self.ids, self.mode, self.node):
+                self._emit({"type": "error", "message": "DEMO: START na ECU 1; oba ECU READY z różnymi ID"})
                 return
             self.round_no += 1
+            self.race_active = True
             self._emit({"type": "race_start", "round": self.round_no, "coordinator": self.node})
             self.root.after(550, self._demo_results)
         elif cmd in {"SEND", "PERIOD", "BURST", "MONITOR", "RECOVER"}:
@@ -154,15 +156,18 @@ class DemoLink:
     def _demo_results(self):
         if not self._alive:
             return
-        winner = min((self.ids[i], i + 1) for i in range(4) if i + 1 != self.node)[1]
-        for n in range(1, 5):
-            competitor = (n != self.node)
-            lost = 1 if competitor and n != winner else 0
+        if not self.race_active:
+            return
+        winner = min((self.ids[i], i + 1) for i in range(2))[1]
+        for n in range(1, 3):
+            lost = 24 if n != winner else 0
             self._emit({"type": "race_result", "round": self.round_no,
                         "node": n, "id": self.ids[n - 1], "arb_lost_delta": lost,
-                        "tx_failed_delta": 0, "competitor": competitor,
-                        "queued": competitor})
-        self.arb_count += 1
+                        "tx_failed_delta": 0, "competitor": True,
+                        "queued": True, "complete": True, "clean": True,
+                        "peer_rx": 24, "expected": 24})
+        self.arb_count += 24 if self.node != winner else 0
+        self.race_active = False
         self._status()
 
     def close(self):
@@ -172,7 +177,7 @@ class DemoLink:
 class SiskApp:
     def __init__(self, root: tk.Tk, demo: bool = False):
         self.root = root
-        root.title("SISK CAN Laboratory v2.2 | AGH EiT")
+        root.title("SISK CAN Laboratory v2.3 TEST | AGH EiT")
         root.geometry("1120x790")
         root.minsize(920, 650)
         root.configure(bg=BG)
@@ -183,6 +188,8 @@ class SiskApp:
         self._device_config: dict = {}
         self.messages = deque(maxlen=3000)
         self.current_round = None
+        self.race_results = {}
+        self.race_generation = 0
         self.filter_id = None
         self.paused = False
         self._last_poll = time.monotonic()
@@ -325,13 +332,13 @@ class SiskApp:
         tab = self._frame()
         self.tabs.add(tab, text="  Arbitraż  ")
         ttk.Label(tab, text="Eksperyment arbitrażu CAN", font=("Segoe UI", 15, "bold")).pack(anchor="w", pady=(0, 5))
-        ttk.Label(tab, text="Cztery węzły READY; jedno ECU wysyła START, pozostałe trzy rywalizują.",
+        ttk.Label(tab, text="Dwa ECU READY. START na ECU 1. Oba ECU nadają po 24 ramki.",
                   style="Muted.TLabel").pack(anchor="w", pady=(0, 14))
 
         settings = ttk.Frame(tab)
         settings.pack(fill="x", pady=(0, 13))
         ttk.Label(settings, text="ID mojego ECU (HEX):").pack(side="left")
-        self.race_id_var = tk.StringVar(value="200")
+        self.race_id_var = tk.StringVar(value="100")
         self.race_id_entry = ttk.Entry(settings, textvariable=self.race_id_var, width=12)
         self.race_id_entry.pack(side="left", padx=8)
         ttk.Button(settings, text="Ustaw ID", command=self._set_race_id).pack(side="left")
@@ -339,7 +346,7 @@ class SiskApp:
         self.ready_button.pack(side="right")
 
         columns = ("ecu", "canid", "priority", "state")
-        self.peer_table = ttk.Treeview(tab, columns=columns, show="headings", height=4)
+        self.peer_table = ttk.Treeview(tab, columns=columns, show="headings", height=2)
         for key, name, width in [("ecu", "Węzeł", 100), ("canid", "CAN ID", 120),
                                  ("priority", "Priorytet ID", 160), ("state", "Gotowość", 180)]:
             self.peer_table.heading(key, text=name)
@@ -347,28 +354,31 @@ class SiskApp:
         self.peer_table.tag_configure("ready", foreground=GREEN)
         self.peer_table.tag_configure("waiting", foreground=YELLOW)
         self.peer_table.pack(fill="x")
-        for i in range(1, 5):
+        for i in range(1, 3):
             self.peer_table.insert("", "end", iid=f"ecu{i}", values=(f"ECU {i}", "—", "—", "WAITING"), tags=("waiting",))
 
         start_line = ttk.Frame(tab)
         start_line.pack(fill="x", pady=12)
-        self.ready_label = ttk.Label(start_line, text="0/4 READY", style="Muted.TLabel")
+        self.ready_label = ttk.Label(start_line, text="0/2 READY", style="Muted.TLabel")
         self.ready_label.pack(side="left")
         self.start_button = ttk.Button(start_line, text="▶ START ARBITRAŻU", style="Primary.TButton", command=self._start_race)
         self.start_button.pack(side="right")
         self.start_button.configure(state="disabled")
         ttk.Separator(tab).pack(fill="x", pady=5)
         ttk.Label(tab, text="Wyniki ostatniej próby", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(8, 8))
-        result_cols = ("ecu", "id", "role", "queued", "lost", "failed")
-        self.result_table = ttk.Treeview(tab, columns=result_cols, show="headings", height=4)
-        for key, name, width in [("ecu", "ECU", 70), ("id", "ID", 85),
-                                 ("role", "Rola", 120), ("queued", "TX queued", 105),
-                                 ("lost", "Utrata arbitrażu Δ", 180), ("failed", "TX failed Δ", 130)]:
+        result_cols = ("ecu", "id", "queued", "complete", "rx", "lost", "failed")
+        self.result_table = ttk.Treeview(tab, columns=result_cols, show="headings", height=2)
+        for key, name, width in [("ecu", "ECU", 70), ("id", "ID", 80),
+                                 ("queued", "TX kolejka", 100), ("complete", "TX zakończone", 115),
+                                 ("rx", "RX od peer", 110), ("lost", "Utrata arbitrażu Δ", 145),
+                                 ("failed", "TX failed Δ", 100)]:
             self.result_table.heading(key, text=name)
             self.result_table.column(key, width=width, anchor="center")
         self.result_table.pack(fill="x")
-        ttk.Label(tab, text="Gdy licznik utraty arbitrażu nie rośnie, eksperyment NIE potwierdza wystąpienia arbitrażu.",
-                  style="Muted.TLabel").pack(anchor="w", pady=(10, 0))
+        self.race_summary_label = ttk.Label(tab, text="Ustaw różne ID i READY na obu ECU.", wraplength=850)
+        self.race_summary_label.pack(anchor="w", pady=(12, 4))
+        ttk.Label(tab, text="Monitor pojedynczych ramek jest chwilowo wstrzymany w czasie próby. RX i liczniki TWAI działają.",
+                  style="Muted.TLabel", wraplength=850).pack(anchor="w", pady=(4, 0))
 
     def _tab_diagnostics(self):
         tab = self._frame()
@@ -396,7 +406,7 @@ class SiskApp:
         controls.pack(fill="x", pady=7)
         ttk.Label(controls, text="Numer ECU:").grid(row=0, column=0, sticky="w", pady=5)
         self.node_var = tk.StringVar(value="1")
-        self.node_combo = ttk.Combobox(controls, textvariable=self.node_var, values=["1", "2", "3", "4"],
+        self.node_combo = ttk.Combobox(controls, textvariable=self.node_var, values=["1", "2"],
                                        width=7, state="readonly")
         self.node_combo.grid(row=0, column=1, padx=8)
         ttk.Button(controls, text="Zapisz ECU", command=self._set_node).grid(row=0, column=2)
@@ -460,6 +470,7 @@ class SiskApp:
             self.link = None
             self.status = {}
             self._device_config.clear()
+            self.race_generation += 1
             self.overview_label.configure(text="ECU —  |  ID —  |  CAN —")
             self.connect_button.configure(text="Połącz")
             self.banner.configure(text="  ROZŁĄCZONO  ", bg="#5f2932")
@@ -470,6 +481,12 @@ class SiskApp:
         self.events = queue.Queue()
         self.status = {}
         self._device_config.clear()
+        self.current_round = None
+        self.race_generation += 1
+        self.race_results.clear()
+        for row in self.result_table.get_children():
+            self.result_table.delete(row)
+        self.race_summary_label.configure(text="Ustaw różne ID i READY na obu ECU.")
         try:
             self.link = DemoLink(self.root, self.events) if port.startswith("DEMO") else SerialLink(port, self.events)
         except Exception as exc:
@@ -541,6 +558,8 @@ class SiskApp:
             if self.link:
                 self._connect()
         elif tp in ("event", "error"):
+            if tp == "error" and ("Race" in str(item.get("message")) or "START" in str(item.get("message"))):
+                self.race_summary_label.configure(text=str(item.get("message", "")))
             self._log(("BŁĄD: " if tp == "error" else "") + str(item.get("message", "")))
 
     def _poll_status(self):
@@ -552,28 +571,41 @@ class SiskApp:
         node = int(status.get("node", 0))
         local_id = int(status.get("id", 0))
         mask = int(status.get("ready_mask", 0))
-        ids = status.get("ids", [0, 0, 0, 0])
-        if not isinstance(ids, list) or len(ids) != 4:
-            ids = [0, 0, 0, 0]
+        ids = status.get("ids", [0, 0])
+        compatible = isinstance(ids, list) and len(ids) == 2 and "race_active" in status
+        if not compatible:
+            ids = [0, 0]
         flags = ready_mask_to_bools(mask)
         ranks = {canid: rank for rank, canid in enumerate(sorted(set(ids)), 1)}
-        for i in range(4):
+        for i in range(2):
             state = "READY" if flags[i] else "WAITING"
-            self.peer_table.item(f"ecu{i+1}", values=(f"ECU {i+1}", f"0x{ids[i]:03X}",
-                                                    str(ranks[ids[i]]), state),
+            self.peer_table.item(f"ecu{i+1}", values=(f"ECU {i+1}", f"0x{ids[i]:03X}" if flags[i] else "—",
+                                                    str(ranks[ids[i]]) if flags[i] else "—", state),
                                  tags=("ready" if flags[i] else "waiting",))
         count = sum(flags)
-        self.ready_label.configure(text=f"{count}/4 READY — START wymaga 4 ECU")
+        active = bool(status.get("race_active"))
+        if not compatible:
+            info = "Wgraj firmware v2.3 na oba XIAO"
+        elif active:
+            info = "Próba w toku…"
+        elif count == 2 and ids[0] == ids[1]:
+            info = "2/2 READY — ID muszą być różne"
+        elif node == 2:
+            info = f"{count}/2 READY — START na ECU 1"
+        else:
+            info = f"{count}/2 READY"
+        self.ready_label.configure(text=info)
         local_ready = bool(status.get("ready", False))
-        self.ready_button.configure(text="Cofnij READY" if local_ready else "Ustaw READY")
+        self.ready_button.configure(text="Cofnij READY" if local_ready else "Ustaw READY", state="disabled" if active or not compatible else "normal")
         can_go = (self.link is not None and status.get("state") == "RUNNING"
+                  and compatible and not active and not status.get("tx_pending", 0)
                   and can_start(mask, ids, status.get("mode", ""), node))
         self.start_button.configure(state="normal" if can_go else "disabled")
         self.overview_label.configure(text=f"ECU {node or '— (ustaw numer)'}  |  ID 0x{local_id:03X}  |  {status.get('bitrate', 0)//1000} kbit/s")
         # Only synchronize on a change reported by the device, not every poll.
         # Never use focus_get(): native ttk popdowns are Tcl-only widgets.
         fields = {
-            "node": (node, self.node_var, str(node if 1 <= node <= 4 else 1)),
+            "node": (node, self.node_var, str(node if 1 <= node <= 2 else 1)),
             "id": (local_id, self.race_id_var, f"{local_id:03X}"),
             "bitrate": (status.get("bitrate", 250000), self.bitrate_var, str(status.get("bitrate", 250000) // 1000)),
             "mode": (status.get("mode", "normal"), self.mode_var, str(status.get("mode", "normal")).upper()),
@@ -675,36 +707,51 @@ class SiskApp:
         self._send(f"ID {canid:03X}")
 
     def _toggle_ready(self):
-        if not 1 <= int(self.status.get("node", 0)) <= 4:
-            messagebox.showwarning("Numer ECU", "Najpierw wybierz numer 1–4 i kliknij Zapisz ECU w zakładce Diagnostyka i ustawienia.")
+        if not 1 <= int(self.status.get("node", 0)) <= 2:
+            messagebox.showwarning("Numer ECU", "Najpierw wybierz numer 1–2 i kliknij Zapisz ECU w zakładce Diagnostyka i ustawienia.")
             return
         is_ready = bool(self.status.get("ready"))
         self._send("READY OFF" if is_ready else "READY ON")
 
     def _start_race(self):
+        self.start_button.configure(state="disabled")
         self._send("START")
 
     def _race_started(self, item: dict):
         round_no = item.get("round")
         self.current_round = round_no
+        self.race_generation += 1
+        generation = self.race_generation
+        self.race_results.clear()
+        self.race_summary_label.configure(text=f"Próba #{round_no}: oczekiwanie na wyniki…")
+        self.start_button.configure(state="disabled")
         for row in self.result_table.get_children():
             self.result_table.delete(row)
         self._log(f"Próba #{round_no}, koordynator ECU {item.get('coordinator')}: START")
+        def check_missing():
+            if self.race_generation == generation and set(self.race_results) != {1, 2}:
+                self.race_summary_label.configure(text="Brak pełnych wyników obu ECU — sprawdź diagnostykę i ponów próbę.")
+        self.root.after(3000, check_missing)
 
     def _race_result(self, item: dict):
         round_no = item.get("round")
         if self.current_round is not None and round_no != self.current_round:
             return
         node = int(item.get("node", 0))
-        role = "UCZESTNIK" if item.get("competitor") else "STARTER"
-        row = (f"ECU {node}", f"0x{int(item.get('id', 0)):03X}", role,
-               "TAK" if item.get("queued") else "NIE", item.get("arb_lost_delta", 0),
+        if node not in (1, 2) or self.current_round is None:
+            return
+        self.race_results[node] = item
+        row = (f"ECU {node}", f"0x{int(item.get('id', 0)):03X}",
+               "24/24" if item.get("queued") else "NIE",
+               "TAK" if item.get("complete") else "NIE",
+               f"{item.get('peer_rx', 0)}/{item.get('expected', 24)}", item.get("arb_lost_delta", 0),
                item.get("tx_failed_delta", 0))
         key = f"node{node}"
         if self.result_table.exists(key):
             self.result_table.item(key, values=row)
         else:
             self.result_table.insert("", "end", iid=key, values=row)
+        self.race_summary_label.configure(text=race_summary(self.race_results))
 
     def _set_node(self):
         self._send(f"NODE {self.node_var.get()}")
